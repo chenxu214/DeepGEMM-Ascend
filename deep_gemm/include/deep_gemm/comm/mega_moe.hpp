@@ -64,8 +64,9 @@ __aicore__ inline void print_peer_timeout(uint32_t rank_idx, uint32_t aiv_idx, u
 
 // Keep the registered four-shard layout and all completion thresholds unchanged.
 template <const auto& W>
-constexpr bool kSingleProgress = DEEP_GEMM_COMBINE_URMA and W.config.supports_slot_table() and
-    W.config.num_max_tokens_per_rank <= layout::BLOCK_M / 2;
+constexpr bool kSingleProgress = W.config.is_glm_ep64_96() or
+    (DEEP_GEMM_COMBINE_URMA and W.config.supports_slot_table() and
+     W.config.num_max_tokens_per_rank <= layout::BLOCK_M / 2);
 
 template <const auto& kWorkspace>
 __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressStage stage,
@@ -171,6 +172,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t thread_idx = threadIdx.x;
 
     constexpr bool kSlots = kUseSlotTable<kWorkspace, kLowLatency>;
+    constexpr bool kInline96 = kLowLatency and kConfig.is_glm_ep64_96();
+    static_assert(!kInline96 || (kWorkspace.reserve_packets && kNumExpertsPerRank == 9 &&
+                                kConfig.num_max_tokens_per_rank * kConfig.num_topk <= 65536 &&
+                                !DEEP_GEMM_PACKED_COMBINE && kNumCores <= kConfig.num_ranks));
     constexpr uint32_t kNumWarps = layout::kDispatchWarps;
     // Free warp 0 only if there is a spare route warp before the count warp.
     constexpr uint32_t kSpare = 2 * kNumExpertsPerRank;
@@ -182,7 +187,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t lane_idx = thread_idx % kNumThreadsPerWarp;
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     // In EP64 all AIV0s join route staging. Broadcast the bank at its existing barrier.
-    constexpr bool kReuseEpoch = kSlots and kConfig.num_max_tokens_per_rank <= layout::BLOCK_M;
+    constexpr bool kReuseEpoch = kInline96 or (kSlots and kConfig.num_max_tokens_per_rank <= layout::BLOCK_M);
     static_assert(not kReuseEpoch or kConfig.num_ranks >= kNumAICores);
     if constexpr (kLowLatency and not kReuseEpoch) {
         if (thread_idx == 0)
@@ -209,7 +214,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         };
         // Metadata owns this UB scratch until the VF completes
         __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
-        static_assert(sizeof(ub_expert_send_count) + sizeof(ub_meta_bank) + sizeof(ub_routes) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
+        // Slot zero travels with the count. The MTE path can use fewer than 32 cores.
+        constexpr uint32_t kOwnedExperts = (kConfig.num_experts + kNumCores - 1) / kNumCores;
+        alignas(32) __ubuf__ uint64_t first_routes[kInline96 ? kOwnedExperts : 1];
+        static_assert(sizeof(ub_expert_send_count) + sizeof(ub_meta_bank) + sizeof(ub_routes) +
+                      (kInline96 ? sizeof(first_routes) : 0) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes,
+                      "Metadata UB overflow");
 
 #if DEEP_GEMM_PACKED_COMBINE
         // Each core already scans all routes. Count earlier experts during that
@@ -265,7 +275,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 if (expert_idx < expert_begin or expert_idx >= expert_end)
                     continue;
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
-                route_slots(expert_idx)[slot_idx] = token_topk_idx;
+                if (kInline96 and slot_idx == 0) {
+                    const auto weight = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
+                    first_routes[expert_idx - expert_begin] = (uint64_t{token_topk_idx} << 32) | weight;
+                } else {
+                    route_slots(expert_idx)[slot_idx] = token_topk_idx;
+                }
             }
 #if DEEP_GEMM_PACKED_COMBINE
             if (expert_begin != 0) {
@@ -294,7 +309,20 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         };
 #endif
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
-            if constexpr (kSlots) {
+            if constexpr (kInline96) {
+                // One 64-bit store per expert, including empty sources:
+                // ready[63], count[62:48], token_topk_idx[47:32], FP32 weight[31:0].
+                for (uint32_t e = expert_begin + thread_idx; e < expert_end; e += layout::kNumDispatchThreads) {
+                    const auto remote = layout::SymBuffer::map(buffer, e / kNumExpertsPerRank, ub_offsets);
+                    const auto dst = kWorkspace.first_packets.template get_ptr<uint64_t>(remote,
+                        layout::inline96_idx(meta_bank, rank_idx, e % kNumExpertsPerRank));
+                    const uint32_t count = ub_expert_send_count[e];
+                    const uint64_t packet = (1ull << 63) | (uint64_t{count} << 48) |
+                                            (count ? first_routes[e - expert_begin] : 0ull);
+                    asc_stcg(dst, packet);
+                }
+                return;
+            } else if constexpr (kSlots) {
                 constexpr uint32_t kSecondWarp = kConfig.second_packet_warp();
                 static_assert(kSecondWarp > 0 and kSecondWarp < kNumWarps - 1);
                 static_assert(2 * kNumExpertsPerRank <= kNumThreadsPerWarp);
@@ -363,9 +391,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 #if DEEP_GEMM_PACKED_COMBINE
             const uint32_t return_base = return_begin(expert_idx);
 #endif
-            // Expert 0 already sent its route in the count packet. Publish the
-            // FP32 bits and the existing arrival bit even for zero weights.
-            for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
+            // Inline96 sent slot zero with the count. The legacy slot protocol
+            // sends expert zero's indices separately from its weights.
+            for (uint32_t slot_idx = lane_idx + (kInline96 ? 1u : 0u); slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
 #if DEEP_GEMM_PACKED_COMBINE
@@ -384,7 +412,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                         kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
                 asc_stcg(dst_meta_ptr,
                     (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) |
-                    (kSlots and local_expert_idx == 0 ? 0u : route));
+                    (kSlots and not kInline96 and local_expert_idx == 0 ? 0u : route));
             }
         }
         if constexpr (not kLowLatency) {
@@ -409,14 +437,30 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const uint32_t src_rank_idx = src_rank_begin + thread_idx;
             uint32_t prefix = 0;
             if (src_rank_idx < kConfig.num_ranks) {
-                __gm__ volatile uint32_t* recv_count_ptr = kSlots and local_expert_idx == 0
-                    ? kWorkspace.first_packets.get_ptr(buffer, layout::first_packet_idx(meta_bank, src_rank_idx))
-                    : kWorkspace.expert_recv_count.get_ptr(buffer,
-                        meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx));
-                DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
-                    __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
-                *recv_count_ptr = 0;
-                prefix &= layout::kCountValueMask;
+                if constexpr (kInline96) {
+                    const auto recv = kWorkspace.first_packets.template get_ptr<uint64_t>(
+                        buffer, layout::inline96_idx(meta_bank, src_rank_idx, local_expert_idx));
+                    uint64_t packet = 0;
+                    DG_SIMT_WAIT_UNTIL(((packet = asc_ldcg(recv)) >> 63) != 0,
+                        __asc_simt_vf::printf("Inline96 count timeout: src=%u expert=%u\n", src_rank_idx, local_expert_idx));
+                    asc_stcg(recv, uint64_t{0});
+                    prefix = (packet >> 48) & 0x7fffu;
+                    if (prefix) {
+                        const auto route = kWorkspace.fast_src_metadata.get_ptr(buffer,
+                            meta_bank * kWorkspace.fast_bank_elems +
+                            kConfig.get_src_metadata_idx(local_expert_idx, src_rank_idx, 0, kConfig.fast_slots));
+                        asc_stcg(route, (packet << 32) | layout::kRecordArrivalBit | ((packet >> 32) & 0xffffu));
+                    }
+                } else {
+                    __gm__ volatile uint32_t* recv_count_ptr = kSlots and local_expert_idx == 0
+                        ? kWorkspace.first_packets.get_ptr(buffer, layout::first_packet_idx(meta_bank, src_rank_idx))
+                        : kWorkspace.expert_recv_count.get_ptr(buffer,
+                            meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx));
+                    DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
+                        __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
+                    *recv_count_ptr = 0;
+                    prefix &= layout::kCountValueMask;
+                }
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
             }
             const uint32_t count = prefix;

@@ -80,6 +80,24 @@ URMA Combine 按本次调用的实际行数选择回传方式。128 至 512 行�
 低延迟模式下，EP64、576 个路由专家、当前视图容量为 96 时，AIV0 将两个 NZ 权重槽按 256 B 交错写入 UB。
 原有实际行数不超过 32 的低延迟路径继续使用交错布局。仅在容量 1024 的视图中传入 96 行不会命中新条件。
 
+### GLM EP64 容量 96
+
+移植自 [MegaMOE_GLM](https://github.com/zhaoyuhsin/DeepGEMM-Ascend-public/tree/904e5fbd1796391a848ca1584a9d9cf2348ef253)。
+在低延迟 MTE 或 URMA V0 下，当视图为 EP64、576 个路由专家、1 个共享专家、TopK8、
+H7168、I3072、容量 96 时，每个本地专家把首条路由和 FP32 权重随计数一起发送。
+记录复用原有双缓冲区中每个来源预留的尾部空间，替代上述专家 0 单独读取权重的路径。
+各 rank 需同步升级并重新捕图。POD Union V2–V5 保留原协议。
+
+32 个 AIC 时启用 8 级 MTE2 Pull 和 GMM1 波次重排。关闭 RMSNorm 且输出为 BF16 时，
+两个 AIV 角色重新分配输出行，整行 Reduce 使用双缓冲。8 个路由全部有效时展开向量归约，
+有无效路由时按有效槽位归约。无需新增环境变量。
+
+在 8 机按上文设置分布式环境变量后，各节点可运行以下检查，替换拓扑文件路径。
+
+```bash
+python3 tests/smoke_pod_urma.py --backend v0 --topology /path/to/pod-topology.json --capacity 96 --rows 96 16 48 96 --soft-clamp
+```
+
 单机 EP8 可用 `python3 tests/test_combine_return_ep8.py` 对照普通 MTE 与低延迟 URMA，
 覆盖合包边界、无效路由、不同 Rank 的行数差异及交替复用两个 Bank。
 

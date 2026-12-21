@@ -425,6 +425,28 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
     asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));
 }
 
+// Specialize only all-valid TopK8. Use the existing vector helper and check every routed vector.
+template <typename Out, typename... RouteWeights>
+__simd_vf__ inline void vf_reduce_full8_7168(__ubuf__ bfloat16_t* inputs, __ubuf__ Out* output,
+                                           __ubuf__ uint16_t* status, uint32_t status_idx, RouteWeights... weights) {
+    static_assert(sizeof...(weights) == 0 || sizeof...(weights) == 8);
+    constexpr uint32_t width = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    static_assert(width == 128 && 7168 % (2 * width) == 0);
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    vector_bfloat16_t zero;
+    asc_duplicate_scalar(zero, 0);
+    vector_uint16_t a, b;
+    asc_duplicate_scalar(a, uint16_t{0});
+    asc_duplicate_scalar(b, uint16_t{0});
+    auto dst = output;
+    #pragma unroll 2
+    for (uint32_t j = 0; j < 7168; j += width)
+        combine_reduce_sentinel_vec<true, true, true>(inputs, dst, j, 8u, 7168u, zero, a, b, weights...);
+    asc_max(a, a, b, mask);
+    asc_reduce_max(a, a, mask);
+    asc_storealign_1st(status, a, static_cast<int32_t>(status_idx));
+}
+
 // SGLang Combine after the caller has checked that all input rows are ready.
 template <bool kAllRoutesValid, typename rmsnorm_type, typename... RouteWeights>
 __simd_vf__ inline void vf_combine_reduce_sglang(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,

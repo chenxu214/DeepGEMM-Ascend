@@ -184,8 +184,21 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         // Partition N-blocks across locality domains; distribute each domain's tasks cyclically.
         const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
+        uint32_t wave_core = local_core_idx;
+        if constexpr (kLowLatency && kConfig.is_glm_ep64_96() && kCoresPerDomain == 16) {
+            // Replay the identical within-domain permutation on AIC, weight and epilogue lanes.
+            // Keep the tile set and dependency order of every wave unchanged.
+            if (phase == BlockPhase::kLinear1 && l1_base + kCoresPerDomain > num_l1_tasks &&
+                local_core_idx >= 4u && local_core_idx < 12u && ((local_core_idx & 3u) < 2u))
+                wave_core = local_core_idx < 8u ? local_core_idx + 4u : local_core_idx - 4u;
+            // Apply a bijection within a single wave on all three pipelines.
+            if (phase == BlockPhase::kLinear1 && l1_base == 0 && num_l1_tasks >= kCoresPerDomain) {
+                if (local_core_idx == 8u || local_core_idx == 9u) wave_core = local_core_idx - 6u;
+                if (local_core_idx == 2u || local_core_idx == 3u) wave_core = local_core_idx + 6u;
+            }
+        }
         const uint32_t local_task_idx = state.task_base[phase_idx] +
-            (local_core_idx + kCoresPerDomain - phase_offsets[phase_idx] % kCoresPerDomain) % kCoresPerDomain;
+            (wave_core + kCoresPerDomain - phase_offsets[phase_idx] % kCoresPerDomain) % kCoresPerDomain;
         state.task_base[phase_idx] += kCoresPerDomain;
         if (local_task_idx < num_tasks[phase_idx]) {
             block_phase = phase;

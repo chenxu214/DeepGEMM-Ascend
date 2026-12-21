@@ -47,6 +47,15 @@ constexpr __aicore__ __attribute__((always_inline)) uint32_t first_packet_idx(ui
     return (bank * kPacketRanks + src) * kFirstPacketWords;
 }
 
+// Each sector-aligned packet has 31 spare words beyond the legacy count and
+// 1024 routes. Place all nine GLM records in its final sector, 32B aligned.
+// Keeping the regions disjoint avoids stale arrival bits across view changes.
+constexpr uint32_t kInline96Start = kPacketMaxTokens + 8;
+static_assert(kInline96Start > 1 + kPacketMaxTokens && kInline96Start + 2 * 9 <= kFirstPacketWords);
+constexpr __aicore__ uint32_t inline96_idx(uint32_t bank, uint32_t src, uint32_t expert) {
+    return first_packet_idx(bank, src) + kInline96Start + 2 * expert;
+}
+
 // EP64 source table: ordinal [15:0], rank [21:16], count - 1 [31:22].
 // Only packed dispatch needs peer bounds. Reuse the spare bits of the original word.
 static_assert(kPacketRanks == 64 && kPacketMaxTokens <= 1024);
@@ -181,6 +190,12 @@ struct Config {
 
     const uint32_t num_max_shared_m_blocks = num_shared_experts > 0 ? ceil_div(num_max_tokens_per_rank, BLOCK_M) : 0;
     const uint64_t num_full_pool_rows = get_num_max_m_blocks() * BLOCK_M;
+
+    constexpr __aicore__ bool is_glm_ep64_96() const {
+        return num_ranks == 64 && num_experts == 576 && num_shared_experts == 1 &&
+               num_max_tokens_per_rank == 96 && num_topk == 8 && hidden == 7168 &&
+               intermediate_hidden == 3072 && pod_union_sync == PodUnionSync::kOff;
+    }
 
     // Each metadata core owns two whole ranks. One warp publishes both
     // ranks' standalone counts. LL routes each token at most once per expert.
